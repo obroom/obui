@@ -89,6 +89,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id
             }
             let _ = DefSubclassProc(hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
             if showing() {
+                // drawing was off, so the EDIT also skipped placing its caret (on focus / click it moves it to the
+                // start of its text area) and it stays at x = 0, off from the hint by the box's padding (EM_SETRECT /
+                // margins). Re-setting the same selection doesn't make it move, so put it there ourselves: the box is
+                // empty, so the caret belongs at the start of the text area (centre / right for ES_CENTER / ES_RIGHT)
+                // only when the caret is this box's (focus moving away destroys it, another box may own it by now)
+                let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                if GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &mut gti).is_ok() && gti.hwndCaret == hwnd {
+                    let mut rc = RECT::default();
+                    let _ = SendMessageW(hwnd, EM_GETRECT, None, Some(LPARAM(&mut rc as *mut RECT as isize)));
+                    let x = match GetWindowLongPtrW(hwnd, GWL_STYLE) as i32 & (ES_CENTER | ES_RIGHT) {
+                        ES_CENTER => (rc.left + rc.right) / 2,
+                        ES_RIGHT => rc.right - 1,
+                        _ => rc.left,
+                    };
+                    let _ = SetCaretPos(x, rc.top);
+                }
                 let hdc = GetDC(Some(hwnd));
                 let _ = HideCaret(Some(hwnd));
                 blit(hwnd, cue, hdc);
