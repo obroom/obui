@@ -1,6 +1,6 @@
 //! 搜索框「框内清除按钮」—— 模拟 HTML `<input type="search">` 右侧的 ✕ (照搬 hotkit src/gui/search_edit.rs)。
 //!
-//! 对任意已创建好的单行搜索 EDIT 调 [`attach`] 即可。按钮做成 **EDIT 的
+//! 对任意已创建好的单行搜索 EDIT 调 [`attach`] 即可 (多行 EDIT 也行: 按钮在右上角, 见 [`reserved_right`])。按钮做成 **EDIT 的
 //! 子窗口**, 三件事全自动、宿主零改动:
 //! - 跟随 EDIT 移动/缩放 (subclass 拦 WM_SIZE 重摆);
 //! - EDIT 隐藏时按钮作为子窗口跟着不可见;
@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// 按钮在 EDIT 内部的控件 ID。EDIT 自己不会有别的子控件, 不存在碰撞。
 const BTN_ID: i32 = 1;
 const SUBCLASS_ID: usize = 0x5EA8;
+/// 多行框里 Shift+Enter 换行走它插字 (不经 WM_CHAR), 也要同步按钮显隐
+const EM_REPLACESEL: u32 = 0x00C2;
 /// 按钮右缘距 EDIT 客户区右缘。
 const RIGHT_PAD: i32 = 3;
 /// 按钮上下各留的空隙 (按钮为正方形, 边长 = 客户区高 - 2×V_INSET)。
@@ -63,8 +65,26 @@ fn btn(edit: HWND) -> Option<HWND> {
     if h.is_invalid() { None } else { Some(h) }
 }
 
+fn multiline(edit: HWND) -> bool {
+    let style = unsafe { GetWindowLongPtrW(edit, GWL_STYLE) };
+    style & ES_MULTILINE as isize != 0
+}
+
+/// 多行框里按钮的边长: 一行字高 + 上下空隙
+fn multiline_side(edit: HWND) -> i32 {
+    let font = HFONT(unsafe { SendMessageW(edit, WM_GETFONT, None, None) }.0 as *mut _);
+    crate::win::text_height(font) + V_INSET * 2
+}
+
+/// 多行框右边要给按钮让出多宽 (没挂按钮 = 0)。多行 EDIT 的文字区由调用方的 EM_SETRECT 决定
+/// (EM_SETMARGINS 会被它盖掉), 调用方设文字区时把右边缩进这么多, 长文字就不会钻到按钮底下
+pub fn reserved_right(edit: HWND) -> i32 {
+    if btn(edit).is_none() { 0 } else { multiline_side(edit) + RIGHT_PAD * 2 }
+}
+
 /// 按 EDIT 当前客户区尺寸重摆按钮 + 刷新右 margin。attach 时和每次
 /// WM_SIZE 后各调一次 (面板 layout 挪 EDIT 也会触发 WM_SIZE)。
+/// 多行框: 按钮在右上角、跟第一行字齐, 右边让位见 [`reserved_right`]
 fn layout(edit: HWND) {
     let Some(b) = btn(edit) else { return };
     let mut rc = RECT::default();
@@ -73,6 +93,13 @@ fn layout(edit: HWND) {
     }
     let h = rc.bottom - rc.top;
     if h <= 0 || rc.right <= 0 {
+        return;
+    }
+    if multiline(edit) {
+        let side = multiline_side(edit);
+        unsafe {
+            let _ = MoveWindow(b, rc.right - RIGHT_PAD - side, V_INSET, side, side, true);
+        }
         return;
     }
     let side = (h - V_INSET * 2).max(12);
@@ -117,6 +144,14 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 // EN_CHANGE, 过滤刷新 + 本组件的显隐同步都顺原链路走。
                 unsafe {
                     let _ = SetWindowTextW(hwnd, windows::core::w!(""));
+                    // 多行 EDIT 被 WM_SETTEXT 改了不发 EN_CHANGE (文档如此): 替它发, 宿主照样知道清空了
+                    if multiline(hwnd)
+                        && let Ok(parent) = GetParent(hwnd)
+                    {
+                        const EN_CHANGE: usize = 0x0300;
+                        let id = GetDlgCtrlID(hwnd) as usize & 0xFFFF;
+                        let _ = SendMessageW(parent, WM_COMMAND, Some(WPARAM(EN_CHANGE << 16 | id)), Some(LPARAM(hwnd.0 as isize)));
+                    }
                     let _ = SetFocus(Some(hwnd));
                 }
                 return LRESULT(0);
@@ -124,7 +159,7 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
         }
         // 所有可能改文字的消息: 先让 EDIT 处理, 再同步按钮显隐。
-        WM_CHAR | WM_KEYUP | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT | WM_IME_CHAR | WM_IME_COMPOSITION => {
+        WM_CHAR | WM_KEYUP | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT | WM_IME_CHAR | WM_IME_COMPOSITION | EM_REPLACESEL => {
             let r = unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
             sync_visibility(hwnd);
             r
