@@ -65,6 +65,7 @@ pub fn set(edit: HWND, hint: &str) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
     let cue = unsafe { &*(data as *const Cue) };
     let showing = || !cue.hint.is_empty() && unsafe { GetWindowTextLengthW(hwnd) } == 0;
+    let shown = || unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0;
     match msg {
         WM_ERASEBKGND if showing() => LRESULT(1),
         WM_PAINT if showing() => unsafe {
@@ -74,8 +75,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         },
-        // the message test goes first: showing() sends WM_GETTEXTLENGTH, which comes back through here
-        _ if (draws_line(msg) || msg == WM_MOUSEMOVE && wp.0 & 0x13 != 0) && showing() => unsafe {
+        // the message test goes first: showing() sends WM_GETTEXTLENGTH, which comes back through here.
+        // Only for a box that is shown: WM_SETREDRAW(1) sets WS_VISIBLE, so switching drawing off and on around a
+        // message that reaches a hidden box (WM_KILLFOCUS while the host hides it) would show it again.
+        // A host that hides the box from inside one of these messages must do so before they get here (install its
+        // own subclass after `set`): in here the box reports itself hidden and comes back shown.
+        _ if (draws_line(msg) || msg == WM_MOUSEMOVE && wp.0 & 0x13 != 0) && shown() && showing() => unsafe {
             // keep the EDIT from wiping its line while it stays empty; if this message fills it, it paints anew.
             // Only the outermost message switches drawing (WM_LBUTTONDOWN sends WM_SETFOCUS from inside)
             let outer = cue.depth.replace(cue.depth.get() + 1) == 0;
