@@ -1,20 +1,20 @@
 //! 卡片式自绘界面 (Win11 设置那个样子): 左边导航, 右边一张张圆角卡片 `[标签 + 灰字说明 | 控件]`。
 //! 从 ObCommander 的设置窗口抽出来, obcmd 和 ObCleaner 共用。
 //!
-//! 用法: 每次重画先排版出一张 [`Frame`] (圆角块 / 文字 / 图标 + 可点区域), 再交给 [`render`] 画:
-//! 圆角块走 Direct2D (抗锯齿, GDI 的 RoundRect 边缘是锯齿), 文字用 GDI 画在上面, 整张先画进内存位图再贴 (不闪)。
+//! 用法: 每次重画先排版出一张 [`Frame`] (圆角块 / 文字 / 图标 + 可点区域), 再交给 [`render`] 画
+//! (窗口自己留着一张 [`Surface`] 的用 [`paint`], 只重画变了的那一块):
+//! 圆角块自己算进像素 (抗锯齿, GDI 的 RoundRect 边缘是锯齿), 文字用 GDI 画在上面, 整张先画进内存位图再贴 (不闪)。
 //! 点击 / 悬停按上一次排版的可点区域查 ([`Frame::hit`])。
 //! 尺寸全按字高 `th` 算, 不写死像素; 颜色全从 [`Pal`] 来, 换主题跟着变。库里不出界面文案。
 
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw};
+use windows::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, ImageList_GetIconSize};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::win::*;
+use crate::{raster, text};
 
 // ───────────── 配色 ─────────────
 
@@ -379,97 +379,141 @@ pub fn to_screen(hwnd: HWND, rc: RECT) -> RECT {
 
 // ───────────── 绘制 ─────────────
 
-fn d2d_color(c: COLORREF) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: (c.0 & 0xFF) as f32 / 255.0, g: (c.0 >> 8 & 0xFF) as f32 / 255.0, b: (c.0 >> 16 & 0xFF) as f32 / 255.0, a: 1.0 }
+/// 能直接读写像素的内存位图 (从上到下, 一个像素 0x00RRGGBB): 圆角块自己算进像素, 文字和图标用 GDI 画在上面。
+/// 窗口留一张跟客户区一样大的, 哪块变了就 [`paint`] 哪块, 再贴到窗口上
+pub struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
 }
 
-fn render_target() -> Option<ID2D1DCRenderTarget> {
-    unsafe {
-        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
-        // dpi 96 = 一个单位就是一个像素 (排版全按像素算)。
-        // SOFTWARE: 默认 (DEFAULT) 会建 D3D 设备, 把显卡驱动整个拉进进程 —— 实测专用内存 +54 MB、线程 +16,
-        // 而这里只是往内存位图里画几十个圆角块, CPU 画绰绰有余 (软件版 +2 MB)
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
-        };
-        factory.CreateDCRenderTarget(&props).ok()
+impl Surface {
+    pub fn new(w: i32, h: i32) -> Option<Surface> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        unsafe {
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            if bits.is_null() {
+                let _ = DeleteObject(bmp.into());
+                return None;
+            }
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, bmp.into());
+            SetBkMode(dc, TRANSPARENT);
+            Some(Surface { dc, bmp, old, bits: bits.cast(), w, h })
+        }
+    }
+
+    pub fn dc(&self) -> HDC {
+        self.dc
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.w, self.h)
+    }
+
+    /// 像素。GDI 画的可能还攒着没落下来, 先让它落
+    pub fn pixels(&mut self) -> &mut [u32] {
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize)
+        }
     }
 }
 
-/// 把显示列表画到 hdc 的 rc 上: 先在内存位图里画好整张再贴上去 (不闪): 底色 bg → 圆角块 (D2D) → 图标 → 文字 (GDI)。
-/// rt = 调用方留着的 D2D 渲染目标 (第一次传 None 进来, 这里建好放回去; 设备丢了会清成 None 下次重建)
-pub fn render(hdc: HDC, rc: &RECT, ops: &[Op], bg: COLORREF, rt: &mut Option<ID2D1DCRenderTarget>) {
-    let (cw, ch) = (rc.right - rc.left, rc.bottom - rc.top);
-    if cw <= 0 || ch <= 0 {
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+impl Op {
+    /// 画出来最多占到哪: 圆角块和文字都不出自己的框, 图标按图像列表里的大小
+    pub fn bounds(&self) -> RECT {
+        match self {
+            Op::Box { rc, .. } | Op::Text { rc, .. } => *rc,
+            Op::Icon { x, y, list, .. } => {
+                let (mut w, mut h) = (0, 0);
+                unsafe {
+                    let _ = ImageList_GetIconSize(*list, Some(&mut w), Some(&mut h));
+                }
+                rect(*x, *y, *x + w, *y + h)
+            }
+        }
+    }
+}
+
+/// 把显示列表画进 `s` 的 `clip` 这一块 (坐标就是 `s` 里的坐标): 底色 bg → 圆角块 → 图标 → 文字。
+/// 只有一小块变了时把那一小块当 `clip` 传进来: 跟它不沾边的不画, 沾边的只画落在里面的部分
+pub fn paint(s: &mut Surface, clip: &RECT, ops: &[Op], bg: COLORREF) {
+    let (w, h) = s.size();
+    let c = rect(clip.left.max(0), clip.top.max(0), clip.right.min(w), clip.bottom.min(h));
+    if c.right <= c.left || c.bottom <= c.top {
         return;
     }
-    unsafe {
-        let mem = CreateCompatibleDC(Some(hdc));
-        let bmp = CreateCompatibleBitmap(hdc, cw, ch);
-        let old = SelectObject(mem, bmp.into());
-        let local = rect(0, 0, cw, ch);
-        fill(mem, &local, bg);
-        if rt.is_none() {
-            *rt = render_target();
-        }
-        if let Some(t) = rt.as_ref()
-            && t.BindDC(mem, &local).is_ok()
+    let touches = |r: &RECT| r.left < c.right && c.left < r.right && r.top < c.bottom && c.top < r.bottom;
+    let px = s.pixels();
+    let base = raster::rgb(bg);
+    for y in c.top..c.bottom {
+        px[(y * w + c.left) as usize..(y * w + c.right) as usize].fill(base);
+    }
+    for op in ops {
+        if let Op::Box { rc, r, fill, line } = op
+            && touches(rc)
         {
-            t.BeginDraw();
-            let mut brushes: Vec<(u32, ID2D1SolidColorBrush)> = Vec::new();
-            let mut brush = |c: COLORREF| -> Option<ID2D1SolidColorBrush> {
-                if let Some((_, b)) = brushes.iter().find(|(k, _)| *k == c.0) {
-                    return Some(b.clone());
-                }
-                let b = t.CreateSolidColorBrush(&d2d_color(c), None).ok()?;
-                brushes.push((c.0, b.clone()));
-                Some(b)
-            };
-            for op in ops {
-                if let Op::Box { rc, r, fill, line } = op {
-                    let rr = |inset: f32| D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: rc.left as f32 + inset, top: rc.top as f32 + inset, right: rc.right as f32 - inset, bottom: rc.bottom as f32 - inset },
-                        radiusX: *r,
-                        radiusY: *r,
-                    };
-                    if let Some(b) = fill.and_then(&mut brush) {
-                        t.FillRoundedRectangle(&rr(0.0), &b);
-                    }
-                    if let Some((c, w)) = line
-                        && let Some(b) = brush(*c)
-                    {
-                        t.DrawRoundedRectangle(&rr(w / 2.0), &b, *w, None);
-                    }
-                }
+            if let Some(f) = fill {
+                raster::round(px, w, &c, rc, *r, *f, None);
             }
-            if t.EndDraw(None, None).is_err() {
-                *rt = None; // 设备丢了 (显卡驱动重置之类): 下次重建
+            if let Some((col, t)) = line {
+                raster::round(px, w, &c, rc, *r, *col, Some(*t));
             }
         }
+    }
+    let dc = s.dc;
+    text::begin();
+    unsafe {
+        // 出去时字体、颜色、裁剪都还原 (字体留在里面选着的话, 它的主人删不掉它)
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, c.left, c.top, c.right, c.bottom);
         for op in ops {
             if let Op::Icon { x, y, list, idx } = op {
-                let _ = ImageList_Draw(*list, *idx, mem, *x, *y, ILD_TRANSPARENT);
+                let _ = ImageList_Draw(*list, *idx, dc, *x, *y, ILD_TRANSPARENT);
             }
         }
-        SetBkMode(mem, TRANSPARENT);
         for op in ops {
-            if let Op::Text { rc, s, font, col, fmt } = op {
-                let old_f = SelectObject(mem, (*font).into());
-                SetTextColor(mem, *col);
-                let mut buf: Vec<u16> = s.encode_utf16().collect();
-                let mut r = *rc;
-                DrawTextW(mem, &mut buf, &mut r, *fmt);
-                SelectObject(mem, old_f);
+            if let Op::Text { rc, s, font, col, fmt } = op
+                && touches(rc)
+            {
+                SelectObject(dc, (*font).into());
+                SetTextColor(dc, *col);
+                text::draw(dc, *font, rc, s, *fmt);
             }
         }
-        let _ = BitBlt(hdc, rc.left, rc.top, cw, ch, Some(mem), 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem);
+        let _ = RestoreDC(dc, saved);
+    }
+}
+
+/// 把显示列表画到 hdc 的 rc 上 (ops 的坐标从 rc 的左上角算起): 先在内存位图里画好整张再贴上去 (不闪)。
+/// `_rt` 以前放 Direct2D 的渲染目标, 现在圆角块自己算 ([`crate::raster`]), 用不着了; 留着只为不动各个程序里的调用
+pub fn render(hdc: HDC, rc: &RECT, ops: &[Op], bg: COLORREF, _rt: &mut Option<ID2D1DCRenderTarget>) {
+    let (cw, ch) = (rc.right - rc.left, rc.bottom - rc.top);
+    let Some(mut s) = Surface::new(cw, ch) else { return };
+    paint(&mut s, &rect(0, 0, cw, ch), ops, bg);
+    unsafe {
+        let _ = BitBlt(hdc, rc.left, rc.top, cw, ch, Some(s.dc), 0, 0, SRCCOPY);
     }
 }
 
@@ -486,6 +530,161 @@ mod tests {
         let d = Pal::new(COLORREF(0x101010), COLORREF(0xEEEEEE), COLORREF(0x2B2B2B), COLORREF(0xDDDDDD), COLORREF(0x3C982B));
         assert_eq!((d.card, d.win, d.fg), (COLORREF(0x2B2B2B), COLORREF(0x101010), COLORREF(0xDDDDDD)));
         assert!(d.is_dark() && !p.is_dark());
+    }
+
+    use windows::Win32::Graphics::Direct2D::Common::*;
+    use windows::Win32::Graphics::Direct2D::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    fn rgb_only(s: &mut Surface) -> Vec<u32> {
+        s.pixels().iter().map(|p| p & 0xFFFFFF).collect()
+    }
+
+    /// 以前的画法 (Direct2D 软件渲染), 留着当对照
+    fn direct2d(ops: &[Op], w: i32, h: i32, bg: COLORREF) -> Vec<u32> {
+        let mut s = Surface::new(w, h).unwrap();
+        s.pixels().fill(raster::rgb(bg));
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let t = factory.CreateDCRenderTarget(&props).unwrap();
+            t.BindDC(s.dc(), &rect(0, 0, w, h)).unwrap();
+            t.BeginDraw();
+            for op in ops {
+                if let Op::Box { rc, r, fill, line } = op {
+                    let rr = |inset: f32| D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: rc.left as f32 + inset, top: rc.top as f32 + inset, right: rc.right as f32 - inset, bottom: rc.bottom as f32 - inset },
+                        radiusX: *r,
+                        radiusY: *r,
+                    };
+                    let brush = |c: COLORREF| {
+                        let col = D2D1_COLOR_F { r: (c.0 & 0xFF) as f32 / 255.0, g: (c.0 >> 8 & 0xFF) as f32 / 255.0, b: (c.0 >> 16 & 0xFF) as f32 / 255.0, a: 1.0 };
+                        t.CreateSolidColorBrush(&col, None).unwrap()
+                    };
+                    if let Some(c) = fill {
+                        t.FillRoundedRectangle(&rr(0.0), &brush(*c));
+                    }
+                    if let Some((c, lw)) = line {
+                        t.DrawRoundedRectangle(&rr(lw / 2.0), &brush(*c), *lw, None);
+                    }
+                }
+            }
+            t.EndDraw(None, None).unwrap();
+        }
+        rgb_only(&mut s)
+    }
+
+    fn boxes() -> Vec<Op> {
+        let b = |l, t, r, bt, rad: f32, fill: Option<u32>, line: Option<(u32, f32)>| Op::Box { rc: rect(l, t, r, bt), r: rad, fill: fill.map(COLORREF), line: line.map(|(c, w)| (COLORREF(c), w)) };
+        vec![
+            b(10, 10, 190, 60, 8.0, Some(0xFFFFFF), Some((0xC8C8C8, 1.0))),     // 卡片
+            b(200, 10, 390, 40, 4.0, Some(0x3C982B), None),                     // 按钮
+            b(200, 50, 240, 70, 10.0, Some(0x808080), None),                    // 开关的底 (两头半圆)
+            b(203, 53, 217, 67, 7.0, Some(0xFFFFFF), None),                     // 开关的圆点
+            b(10, 70, 190, 100, 0.0, Some(0x202020), None),                     // 直角
+            b(10, 110, 100, 140, 6.0, None, Some((0x0000CC, 2.0))),             // 粗线 (焦点框)
+            b(110, 110, 190, 140, 5.4, None, Some((0x000000, 1.5))),
+            b(250, 50, 390, 140, 999.0, Some(0x1E90FF), Some((0x000000, 1.0))), // 圆角比半边还大 → 椭圆
+            b(10, 150, 30, 290, 6.0, Some(0xAAAAAA), None),                     // 滚动条那样又细又高的
+            b(40, 150, 390, 290, 12.0, Some(0xF3F3F3), Some((0xE0E0E0, 1.0))),
+            b(60, 170, 200, 200, 3.0, Some(0x000000), Some((0xFFFFFF, 1.0))),
+            b(220, 170, 300, 200, 0.0, None, Some((0x000000, 2.0))),            // 直角粗线
+        ]
+    }
+
+    #[test]
+    fn boxes_match_direct2d() {
+        let (w, h, bg) = (400, 300, COLORREF(0xF0F0F0));
+        let ops = boxes();
+        let old = direct2d(&ops, w, h, bg);
+        let mut s = Surface::new(w, h).unwrap();
+        paint(&mut s, &rect(0, 0, w, h), &ops, bg);
+        let new = rgb_only(&mut s);
+        let (mut worst, mut off, mut far) = (0, 0, 0);
+        for (a, b) in old.iter().zip(&new) {
+            let d = (0..3).map(|i| ((a >> (i * 8) & 0xFF) as i32 - (b >> (i * 8) & 0xFF) as i32).abs()).max().unwrap();
+            worst = worst.max(d);
+            off += (d > 0) as i32;
+            far += (d > 24) as i32;
+        }
+        println!("boxes vs Direct2D: 差得最多 {worst}, 不一样的像素 {off}, 差 24 以上的 {far} (共 {})", old.len());
+        // 直边一个像素不差; 弧上的边缘像素会差一点: Direct2D 把弧拆成折线 (最多往里缩四分之一个像素), 这里按真的圆算
+        assert!(worst <= 56 && far <= 160 && off <= 1500, "worst {worst} far {far} off {off}");
+    }
+
+    #[test]
+    fn fast_text_matches_drawtext() {
+        let fonts = Fonts::new();
+        let texts = ["设置", "心流工具箱：轻巧、顺手、随心。", "Ctrl+Alt+S", "The flow kit: light, handy, your way.", "剪贴板历史 Clipboard 123", "😀 表情 ✓ →", "a", "  前后有空格  ", "fi ffl AV To WA"];
+        let glyphs = ["\u{E713}", "\u{E8BB}"];
+        let (w, h) = (760, 70);
+        let mut a = Surface::new(w, h).unwrap();
+        let mut b = Surface::new(w, h).unwrap();
+        let mut n = 0;
+        for (font, list) in [(fonts.body, &texts[..]), (fonts.small, &texts[..]), (fonts.strong, &texts[..]), (fonts.title, &texts[..]), (fonts.icon, &glyphs[..])] {
+            let th = text_height(font);
+            for s in list {
+                let tw = text_width(font, s);
+                for fmt in [LEFT_MID, RIGHT_MID, CENTER_MID] {
+                    for room in [tw - 7, tw - 1, tw, tw + 1, tw + 60] {
+                        for tall in [th - 5, th, th + 7, th * 2 + 1] {
+                            let rc = rect(20, 8, 20 + room.max(1), 8 + tall);
+                            for (sf, fast) in [(&mut a, false), (&mut b, true)] {
+                                sf.pixels().fill(0xFFFFFF);
+                                unsafe {
+                                    let dc = sf.dc();
+                                    let old = SelectObject(dc, font.into());
+                                    SetTextColor(dc, COLORREF(0x202020));
+                                    if fast {
+                                        text::begin();
+                                        text::draw(dc, font, &rc, s, fmt);
+                                    } else {
+                                        let mut buf: Vec<u16> = s.encode_utf16().collect();
+                                        let mut r = rc;
+                                        DrawTextW(dc, &mut buf, &mut r, fmt);
+                                    }
+                                    SelectObject(dc, old);
+                                }
+                            }
+                            assert!(rgb_only(&mut a) == rgb_only(&mut b), "{s:?} fmt {:#x} 宽 {room} (字宽 {tw}) 高 {tall} (字高 {th})", fmt.0);
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("fast text: {n} 种情况跟 DrawTextW 一个像素不差");
+    }
+
+    #[test]
+    fn painting_a_part_matches_the_whole() {
+        let fonts = Fonts::new();
+        let mut ops = boxes();
+        ops.push(Op::Text { rc: rect(20, 14, 380, 44), s: "只重画一小块 partial repaint".into(), font: fonts.body, col: COLORREF(0x202020), fmt: LEFT_MID });
+        ops.push(Op::Text { rc: rect(50, 160, 380, 280), s: "折行的说明文字, 写得长一点好让它折成好几行。The quick brown fox jumps over the lazy dog, again and again.".into(), font: fonts.small, col: COLORREF(0x5C5C5C), fmt: WRAP });
+        let (w, h, bg) = (400, 300, COLORREF(0xF0F0F0));
+        let mut whole = Surface::new(w, h).unwrap();
+        paint(&mut whole, &rect(0, 0, w, h), &ops, bg);
+        let whole = rgb_only(&mut whole);
+        for clip in [rect(37, 13, 141, 47), rect(180, 30, 260, 180), rect(-20, 250, 500, 400), rect(60, 165, 61, 166)] {
+            let mut part = Surface::new(w, h).unwrap();
+            part.pixels().fill(0x123456);
+            paint(&mut part, &clip, &ops, bg);
+            let part = rgb_only(&mut part);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) as usize;
+                    let want = if inside(&clip, x, y) { whole[i] } else { 0x123456 };
+                    assert_eq!(part[i], want, "clip {clip:?} 像素 {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -296,31 +296,38 @@ pub fn icon_font(px: i32) -> HFONT {
     icon_font_q(px, CLEARTYPE_QUALITY)
 }
 
-/// 字体的实测行高 (px)。界面各处的尺寸都按它算, 不写死像素 (进程是 DPI 感知的)
-/// 一段文字用这个字体画出来有多宽 (px)。列宽写死像素在高 DPI / 换字体之后就不对了, 该量就量
-pub fn text_width(font: HFONT, s: &str) -> i32 {
-    unsafe {
-        let hdc = CreateCompatibleDC(None);
-        let old = SelectObject(hdc, font.into());
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut size = windows::Win32::Foundation::SIZE::default();
-        let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(hdc, &w, &mut size);
-        SelectObject(hdc, old);
-        let _ = DeleteDC(hdc);
-        size.cx
-    }
+thread_local! {
+    /// 量字用的内存 DC, 一个线程一个, 一直留着: 量一次现建现删一个要十几微秒, 一页要量几百次
+    static SCRATCH: HDC = unsafe { CreateCompatibleDC(None) };
 }
 
+/// 借量字用的 DC 干一件事, 这期间里面选着 `font` (出来就换回去, 不然这个字体删不掉)
+pub fn with_font<R>(font: HFONT, f: impl FnOnce(HDC) -> R) -> R {
+    SCRATCH.with(|dc| unsafe {
+        let old = SelectObject(*dc, font.into());
+        let r = f(*dc);
+        SelectObject(*dc, old);
+        r
+    })
+}
+
+/// 一段文字用这个字体画出来有多宽 (px)。列宽写死像素在高 DPI / 换字体之后就不对了, 该量就量
+pub fn text_width(font: HFONT, s: &str) -> i32 {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    with_font(font, |dc| unsafe {
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &w, &mut size);
+        size.cx
+    })
+}
+
+/// 字体的实测行高 (px)。界面各处的尺寸都按它算, 不写死像素 (进程是 DPI 感知的)
 pub fn text_height(font: HFONT) -> i32 {
-    unsafe {
-        let hdc = CreateCompatibleDC(None);
-        let old = SelectObject(hdc, font.into());
+    with_font(font, |dc| unsafe {
         let mut tm = TEXTMETRICW::default();
-        let _ = GetTextMetricsW(hdc, &mut tm);
-        SelectObject(hdc, old);
-        let _ = DeleteDC(hdc);
+        let _ = GetTextMetricsW(dc, &mut tm);
         tm.tmHeight.max(12)
-    }
+    })
 }
 
 /// 图标字体字符 → size×size 的 32 位预乘 alpha 位图: 白字黑底画一遍, 覆盖率当 alpha 再乘上目标色。

@@ -10,6 +10,8 @@
 
 pub mod card;
 pub mod cue;
+pub mod raster;
 pub mod search_edit;
 pub mod taskdlg;
+mod text;
 pub mod win;
