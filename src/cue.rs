@@ -126,7 +126,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id
         }
         WM_NCDESTROY => unsafe {
             let _ = RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS_ID);
-            drop(Box::from_raw(data as *mut Cue));
+            Box::from_raw(data as *mut Cue).free();
             DefSubclassProc(hwnd, msg, wp, lp)
         },
         _ => {
