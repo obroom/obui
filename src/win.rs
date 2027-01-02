@@ -627,8 +627,8 @@ pub fn dress(hwnd: HWND, dark: bool, bg: COLORREF, fg: COLORREF) {
         match cls.to_ascii_lowercase().as_str() {
             // 输入框和下拉框: CFD = Common File Dialog, 资源管理器的文件对话框用的就是这套
             "edit" | "combobox" | "richedit50w" => dark_theme_named(h, true, windows::core::w!("DarkMode_CFD")),
-            // 按钮 / 复选框 / 单选
-            "button" => dark_theme(h, true),
+            // 按钮 / 复选框 / 单选; 列表框是为了它的滚动条
+            "button" | "listbox" => dark_theme(h, true),
             "syslistview32" | "systreeview32" => {
                 send(h, LVM_SETBKCOLOR, 0, cx.bg.0 as isize);
                 send(h, LVM_SETTEXTBKCOLOR, 0, cx.bg.0 as isize);
