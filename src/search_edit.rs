@@ -22,6 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 按钮在 EDIT 内部的控件 ID。EDIT 自己不会有别的子控件, 不存在碰撞。
 const BTN_ID: i32 = 1;
+/// 密码框最右边的眼睛 ([`attach_secret`])
+const EYE_ID: i32 = 2;
+const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 const SUBCLASS_ID: usize = 0x5EA8;
 /// 多行框里 Shift+Enter 换行走它插字 (不经 WM_CHAR), 也要同步按钮显隐
 const EM_REPLACESEL: u32 = 0x00C2;
@@ -32,25 +36,41 @@ const V_INSET: i32 = 3;
 
 /// 给单行搜索 EDIT 挂上框内清除按钮。EDIT 创建后调一次即可。
 pub fn attach(edit: HWND) {
+    attach_with(edit, &[BTN_ID]);
+}
+
+/// 密码 / 密钥框 (ES_PASSWORD): 除了 ✕, 最右边多一只眼睛, 点了看原文、再点藏回去
+pub fn attach_secret(edit: HWND) {
+    attach_with(edit, &[BTN_ID, EYE_ID]);
+    if let Some(eye) = child(edit, EYE_ID) {
+        unsafe {
+            let _ = ShowWindow(eye, SW_SHOWNA);
+        }
+    }
+}
+
+fn attach_with(edit: HWND, ids: &[i32]) {
     if edit.is_invalid() {
         return;
     }
     unsafe {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
-        let _ = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            windows::core::w!("BUTTON"),
-            None,
-            WS_CHILD | WINDOW_STYLE(BS_OWNERDRAW as u32),
-            0,
-            0,
-            1,
-            1,
-            Some(edit),
-            Some(HMENU(BTN_ID as *mut _)),
-            Some(hinstance.into()),
-            None,
-        );
+        for &id in ids {
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("BUTTON"),
+                None,
+                WS_CHILD | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                0,
+                0,
+                1,
+                1,
+                Some(edit),
+                Some(HMENU(id as isize as *mut _)),
+                Some(hinstance.into()),
+                None,
+            );
+        }
         // WS_CLIPCHILDREN: EDIT 重画文字时不刷按钮那块, 避免闪烁/残影。
         let style = GetWindowLongPtrW(edit, GWL_STYLE);
         SetWindowLongPtrW(edit, GWL_STYLE, style | WS_CLIPCHILDREN.0 as isize);
@@ -61,8 +81,17 @@ pub fn attach(edit: HWND) {
 }
 
 fn btn(edit: HWND) -> Option<HWND> {
-    let h = unsafe { GetDlgItem(Some(edit), BTN_ID).unwrap_or_default() };
+    child(edit, BTN_ID)
+}
+
+fn child(edit: HWND, id: i32) -> Option<HWND> {
+    let h = unsafe { GetDlgItem(Some(edit), id).unwrap_or_default() };
     if h.is_invalid() { None } else { Some(h) }
+}
+
+/// 密码框现在是圆点 (没露出原文)
+fn hidden(edit: HWND) -> bool {
+    unsafe { SendMessageW(edit, EM_GETPASSWORDCHAR, None, None) }.0 != 0
 }
 
 fn multiline(edit: HWND) -> bool {
@@ -103,11 +132,17 @@ fn layout(edit: HWND) {
         return;
     }
     let side = (h - V_INSET * 2).max(12);
+    // 有眼睛: 它占最右边, ✕ 往左让一格
+    let eye = child(edit, EYE_ID);
+    let shift = if eye.is_some() { side + 1 } else { 0 };
     unsafe {
-        let _ = MoveWindow(b, rc.right - RIGHT_PAD - side, (h - side) / 2, side, side, true);
+        if let Some(e) = eye {
+            let _ = MoveWindow(e, rc.right - RIGHT_PAD - side, (h - side) / 2, side, side, true);
+        }
+        let _ = MoveWindow(b, rc.right - RIGHT_PAD - side - shift, (h - side) / 2, side, side, true);
         const EM_SETMARGINS: u32 = 0x00D3;
         const EC_RIGHTMARGIN: usize = 2;
-        let margin = ((side + RIGHT_PAD * 2) as isize) << 16; // 右 margin 在 HIWORD
+        let margin = ((side + shift + RIGHT_PAD * 2) as isize) << 16; // 右 margin 在 HIWORD
         let _ = SendMessageW(edit, EM_SETMARGINS, Some(WPARAM(EC_RIGHTMARGIN)), Some(LPARAM(margin)));
     }
 }
@@ -131,7 +166,11 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_DRAWITEM => {
             let dis = unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) };
             if dis.CtlID as i32 == BTN_ID {
-                draw_clear_button(dis);
+                draw_button(dis, 0xE894); // Clear ✕
+                return LRESULT(1);
+            }
+            if dis.CtlID as i32 == EYE_ID {
+                draw_button(dis, if hidden(hwnd) { 0xE7B3 } else { 0xED1A }); // RedEye / Hide
                 return LRESULT(1);
             }
             unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
@@ -151,6 +190,17 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         const EN_CHANGE: usize = 0x0300;
                         let id = GetDlgCtrlID(hwnd) as usize & 0xFFFF;
                         let _ = SendMessageW(parent, WM_COMMAND, Some(WPARAM(EN_CHANGE << 16 | id)), Some(LPARAM(hwnd.0 as isize)));
+                    }
+                    let _ = SetFocus(Some(hwnd));
+                }
+                return LRESULT(0);
+            }
+            if id == EYE_ID && code == 0 {
+                unsafe {
+                    let _ = SendMessageW(hwnd, EM_SETPASSWORDCHAR, Some(WPARAM(if hidden(hwnd) { 0 } else { '●' as usize })), None);
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    if let Some(e) = child(hwnd, EYE_ID) {
+                        let _ = InvalidateRect(Some(e), None, true);
                     }
                     let _ = SetFocus(Some(hwnd));
                 }
@@ -181,13 +231,13 @@ pub(crate) fn mix(a: COLORREF, b: COLORREF, num: i32, den: i32) -> COLORREF {
     COLORREF(ch(0, 0) | (ch(8, 8) << 8) | (ch(16, 16) << 16))
 }
 
-/// 自绘 ✕: 字形 0xE894 (Clear), 平时半淡、hover 画圆角高亮并
+/// 自绘图标按钮 (✕ / 眼睛): 平时半淡、hover 画圆角高亮并
 /// 转正文色 —— 与 HTML search ✕ 观感一致。
 ///
 /// 配色不硬编码: 把 WM_CTLCOLOREDIT 原样发给宿主 (EDIT 的父窗口 = 面板), 面板
 /// 会在我们的 HDC 上 SetBkColor/SetTextColor (暗色主题就是这么给输入框着色的);
 /// 拿到底/字两色后按比例混色, 任何主题下自动协调。
-fn draw_clear_button(dis: &DRAWITEMSTRUCT) {
+fn draw_button(dis: &DRAWITEMSTRUCT, glyph: u16) {
     let hdc = dis.hDC;
     let rc = dis.rcItem;
     let is_hot = (dis.itemState.0 & 0x0040) != 0; // ODS_HOTLIGHT
@@ -230,7 +280,7 @@ fn draw_clear_button(dis: &DRAWITEMSTRUCT) {
         let col = if is_hot || is_sel { txt } else { mix(txt, bk, 2, 5) };
         let _ = SetTextColor(hdc, col);
         let _ = SetBkMode(hdc, TRANSPARENT);
-        let mut ch = [0xE894u16]; // Clear ✕
+        let mut ch = [glyph];
         let mut rc_mut = rc;
         let _ = DrawTextW(hdc, &mut ch, &mut rc_mut, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, old_font);
